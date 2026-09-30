@@ -14,6 +14,7 @@
 #include "safety/safety_subaru_preglobal.h"
 #include "safety/safety_mazda.h"
 #include "safety/safety_nissan.h"
+#include "safety/safety_byd.h"
 #include "safety/safety_volkswagen_mqb.h"
 #include "safety/safety_volkswagen_pq.h"
 #include "safety/safety_elm327.h"
@@ -38,6 +39,7 @@
 #define SAFETY_SUBARU 11U
 #define SAFETY_MAZDA 13U
 #define SAFETY_NISSAN 14U
+#define SAFETY_BYD 35U
 #define SAFETY_VOLKSWAGEN_MQB 15U
 #define SAFETY_ALLOUTPUT 17U
 #define SAFETY_GM_ASCM 18U
@@ -307,6 +309,7 @@ const safety_hook_config safety_hook_registry[] = {
   {SAFETY_SUBARU, &subaru_hooks},
   {SAFETY_VOLKSWAGEN_MQB, &volkswagen_mqb_hooks},
   {SAFETY_NISSAN, &nissan_hooks},
+  {SAFETY_BYD, &byd_hooks},
   {SAFETY_NOOUTPUT, &nooutput_hooks},
   {SAFETY_HYUNDAI_LEGACY, &hyundai_legacy_hooks},
   {SAFETY_MAZDA, &mazda_hooks},

@@ -36,4 +36,10 @@ void detect_board_type(void) {
     hw_type = HW_TYPE_BLACK_PANDA;
     current_board = &board_black;
   }
+
+  // tici-compatible clone board: GPIO straps match no official layout
+  // (detects UNKNOWN/BLACK-ish). Force UNO like the vendor firmware does -
+  // UNO is USB-transported (this board's panda is USB-wired, not SPI).
+  hw_type = HW_TYPE_UNO;
+  current_board = &board_uno;
 }

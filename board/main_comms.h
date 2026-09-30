@@ -346,6 +346,13 @@ int comms_control_handler(ControlPacket_t *req, uint8_t *resp) {
         heartbeat_lost = false;
         heartbeat_disabled = false;
         heartbeat_engaged = (req->param1 == 1U);
+        // Song Plus DM-i: OP re-engages while moving (MADS unified, ACC
+        // re-SET) without any resume-button moment, so unlike stock PCM
+        // cars the panda would never re-allow steering TX and the host's
+        // 60 s mismatch check would fire "Controls Mismatch" (route
+        // 19610c61f2). Mirror the heartbeat into controls_allowed: rise
+        // immediately, drop stays on the 3-strike path in main.c.
+        controls_allowed = heartbeat_engaged;
         break;
       }
     // **** 0xf6: set siren enabled
