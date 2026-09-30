@@ -141,6 +141,7 @@ class Panda:
   SAFETY_FAW = 26
   SAFETY_BODY = 27
   SAFETY_HYUNDAI_CANFD = 28
+  SAFETY_BYD = 35  # must match SAFETY_BYD (35U) in board/safety.h and byd @35 in cereal
 
   SERIAL_DEBUG = 0
   SERIAL_ESP = 1
