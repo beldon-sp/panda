@@ -15,6 +15,8 @@ int get_health_pkt(void *dat) {
   // Use the GPIO pin to determine ignition or use a CAN based logic
   health->ignition_line_pkt = (uint8_t)(current_board->check_ignition());
   health->ignition_can_pkt = ignition_can;
+  // health v17 field: the baseline app has no wake-on-CAN feature
+  health->wake_on_can_pkt = 0;
 
   health->controls_allowed_pkt = controls_allowed;
   health->safety_tx_blocked_pkt = safety_tx_blocked;

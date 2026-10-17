@@ -1,6 +1,12 @@
 // When changing these structs, python/__init__.py needs to be kept up to date!
+//
+// 2026-10-18: bumped to health v17 to match the carrot host (a3fbd86f): added
+// the wake_on_can_pkt byte after ignition_can_pkt. The 0.9.x baseline app
+// has no wake-on-CAN feature, so the field is always written 0 — layout and
+// semantics now match panda/board/health.h in the carrot tree exactly, and
+// the host needs no v16 compat shims.
 
-#define HEALTH_PACKET_VERSION 16
+#define HEALTH_PACKET_VERSION 17
 struct __attribute__((packed)) health_t {
   uint32_t uptime_pkt;
   uint32_t voltage_pkt;
@@ -12,6 +18,7 @@ struct __attribute__((packed)) health_t {
   uint32_t faults_pkt;
   uint8_t ignition_line_pkt;
   uint8_t ignition_can_pkt;
+  uint8_t wake_on_can_pkt;
   uint8_t controls_allowed_pkt;
   uint8_t car_harness_status_pkt;
   uint8_t safety_mode_pkt;
