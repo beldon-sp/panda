@@ -31,7 +31,11 @@ def get_version(builder, build_type):
     git = subprocess.check_output(["git", "rev-parse", "--short=8", "HEAD"], encoding='utf8').strip()
   except subprocess.CalledProcessError:
     git = "unknown"
-  return f"{builder}-{git}-{build_type}"
+  # RELAY=1 advertises the byd RELAY_ONLY safety support in the version
+  # string; byd_long_flasher records it to the "BydFwVersion" param and
+  # card.py gates byd+RELAY_ONLY passive safety on it.
+  feat = "-relay" if "RELAY" in os.environ else ""
+  return f"{builder}-{git}-{build_type}{feat}"
 
 def get_key_header(name):
   from Crypto.PublicKey import RSA

@@ -26,6 +26,13 @@
 //    the 0x32E accel checks and the bus2->bus0 forward block for 0x32D/E/F.
 //    Mirrors opendbc/safety/modes/byd.h in the main repo (no MADS here: this
 //    tree gates lateral on pcm_cruise_check/controls_allowed directly).
+//  param 4 (RELAY_ONLY, dashcam forward-only bridge): the panda becomes a
+//    transparent bus0<->bus2 Y-wire. Every host TX is rejected and the
+//    0x316/0x1E2 forward blocks are lifted (they only exist because OP
+//    re-broadcasts those addresses - in this mode it never transmits at
+//    all), so the stock camera/radar reach the car exactly as they would
+//    without the device. card.py selects this instead of noOutput for byd
+//    when the flashed firmware advertises support ("BydFwVersion" param).
 //
 // TODO(Song Plus DM-i): verify LKAS_Output scaling and driver torque
 // thresholds from real vehicle CAN logs. 0x122 is confirmed to read all
@@ -33,6 +40,7 @@
 
 #define BYD_PARAM_ANGLE_STEERING 1
 #define BYD_PARAM_LONGITUDINAL 2
+#define BYD_PARAM_RELAY_ONLY 4
 
 // ACC main fall hold (0x32D frames): mirrors BYD_ACC_MAIN_FALL_HOLD in
 // opendbc/safety/modes/byd.h. The camera drops the main posture for ~2 s with
@@ -45,6 +53,7 @@
 static bool byd_brake_pedal_pressed = false;
 static bool byd_angle_steering = false;
 static bool byd_longitudinal = false;
+static bool byd_relay_only = false;
 static unsigned int byd_acc_main_hold = 0U;  // 0x32D frames since main dropped
 
 static void byd_rx_hook(const CANPacket_t *to_push) {
@@ -139,6 +148,14 @@ static bool byd_tx_hook(const CANPacket_t *to_send) {
   bool tx = true;
   bool violation = false;
   int addr = GET_ADDR(to_send);
+
+  // RELAY_ONLY: every host frame is rejected. The caller counts the reject
+  // into safetyTxBlocked, which is the tripwire - a healthy passive BYD
+  // state must never move that counter (card gates controls_update on
+  // passive, MADS is short-circuited for byd).
+  if (byd_relay_only) {
+    return false;
+  }
 
   if (byd_angle_steering) {
     const SteeringLimits BYD_ANGLE_STEERING_LIMITS = {
@@ -260,6 +277,14 @@ static int byd_fwd_hook(int bus_num, int addr) {
     bus_fwd = 0;
   }
 
+  // RELAY_ONLY: transparent Y-wire, nothing is blocked. The 0x316/0x1E2
+  // blocks below only exist because OP re-broadcasts those addresses; with
+  // host TX rejected there is a single sender per frame and blocking it
+  // would starve the stock LKAS path instead.
+  if (byd_relay_only) {
+    return bus_fwd;
+  }
+
   bool block_msg = (addr == 0x1E2U) || (addr == 0x316U);
 
   // OP longitudinal: block the ACC domain's own frames from relaying onto
@@ -304,6 +329,13 @@ static safety_config byd_init(uint16_t param) {
     {0x3B0, 0, 8},  // PCM_BUTTONS (SNG auto-resume)
   };
 
+  // RELAY_ONLY: host TX is rejected unconditionally in byd_tx_hook; the C
+  // whitelist cannot be a zero-length array, so this never-matched sentinel
+  // entry is the belt to that suspenders.
+  static const CanMsg BYD_TX_MSGS_RELAY[] = {
+    {0x000U, 0, 0},
+  };
+
   static RxCheck byd_rx_checks_torque[] = {
     {.msg = {{0x11F, 0, 5, .frequency = 100U}, { 0 }, { 0 }}},  // EPS
     {.msg = {{0x122, 0, 8, .frequency = 50U}, { 0 }, { 0 }}},   // WHEEL_SPEED (all zeros on Song Plus, liveness only)
@@ -323,8 +355,27 @@ static safety_config byd_init(uint16_t param) {
     {.msg = {{0x32D, 2, 8, .frequency = 10U}, { 0 }, { 0 }}},   // ACC_HUD_ADAS (camera side, bus 2)
   };
 
+  // Q1 (design): same bus-0 set as the torque path but WITHOUT the bus-2
+  // 0x32D entry - a passive mode must not raise safetyRxChecksInvalid (and
+  // via it controlsMismatch) over a missing camera-side frame.
+  static RxCheck byd_rx_checks_relay[] = {
+    {.msg = {{0x11F, 0, 5, .frequency = 100U}, { 0 }, { 0 }}},  // EPS
+    {.msg = {{0x122, 0, 8, .frequency = 50U}, { 0 }, { 0 }}},   // WHEEL_SPEED
+    {.msg = {{0x1F0, 0, 8, .frequency = 20U}, { 0 }, { 0 }}},   // ESP_SPEED (real vehicle speed)
+    {.msg = {{0x242, 0, 8, .frequency = 50U}, { 0 }, { 0 }}},   // DRIVE_STATE
+    {.msg = {{0x342, 0, 8, .frequency = 50U}, { 0 }, { 0 }}},   // PEDAL
+    {.msg = {{0x318, 0, 8, .frequency = 50U}, { 0 }, { 0 }}},   // ACC_EPS_STATE
+  };
+
   safety_config ret;
-  if (GET_FLAG(param, BYD_PARAM_ANGLE_STEERING)) {
+  byd_relay_only = GET_FLAG(param, BYD_PARAM_RELAY_ONLY);
+  if (byd_relay_only) {
+    // forward-only bridge: no OP TX in any form, no longitudinal frame
+    // blocking, angle path unused - the flag dominates the others.
+    byd_angle_steering = false;
+    byd_longitudinal = false;
+    ret = BUILD_SAFETY_CFG(byd_rx_checks_relay, BYD_TX_MSGS_RELAY);
+  } else if (GET_FLAG(param, BYD_PARAM_ANGLE_STEERING)) {
     ret = BUILD_SAFETY_CFG(byd_rx_checks_angle, BYD_TX_MSGS_ANGLE);
   } else if (GET_FLAG(param, BYD_PARAM_LONGITUDINAL)) {
     ret = BUILD_SAFETY_CFG(byd_rx_checks_torque, BYD_TX_MSGS_LONG);
