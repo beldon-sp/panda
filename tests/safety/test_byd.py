@@ -483,5 +483,192 @@ class TestBydSafetyLong(BydButtonTestBase, common.PandaCarSafetyTest, common.Dri
     self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_TORQUE, 0)))
 
 
+class TestBydHeartbeatVeto(unittest.TestCase):
+  """FW-A1 heartbeat veto latch + FW-A2 ALLOUTPUT de-registration.
+
+  The 0xf3 heartbeat USB command is simulated through the REAL firmware code
+  path (no shadow logic): set_heartbeat_engaged() writes the flag the handler
+  writes, and safety_heartbeat_apply() is the exact engagement application the
+  handler calls (controls_allowed = heartbeat_engaged && !safety_veto_latched).
+  heartbeat_mismatch_tick() is the exact function main.c ticks at 1 Hz for the
+  3-strike mismatch (it lives in safety.h so this harness compiles it).
+
+  Route 19610c61f2 context: the heartbeat mirror into controls_allowed stays
+  for MADS re-SET with no resume-button moment; the latch only blocks revival
+  AFTER one of the core vetoes fired, and the car-side ACC rising edge (the
+  standby-posture frame, AccState=1 + AccOn1=1) is the on-road recovery path.
+  """
+
+  # index of 0x32D ACC_HUD_ADAS in byd_rx_checks_long (safety_byd.h order)
+  RXCHECK_IDX_ACC_HUD = 5
+
+  # this class is a behavior test, not a car port: empty TX list so the
+  # cross-mode TX collision scan in common.test_tx_hook_on_wrong_safety_mode
+  # (which imports every test module and reads every Test* class) skips it
+  TX_MSGS: list = []
+
+  # BYD_ACC_MAIN_FALL_HOLD in safety_byd.h, plus margin
+  MAIN_FALL_HOLD_FRAMES = 65
+
+  def setUp(self):
+    self.packer = BydPacker("byd_general_pt")
+    self.safety = libpanda_py.libpanda
+    self.safety.set_safety_hooks(SAFETY_BYD, 2)  # LONG: richest rx_checks
+    self.safety.init_tests()
+    self.safety.set_timer(0)
+
+  def _rx(self, msg):
+    return self.safety.safety_rx_hook(msg)
+
+  def _tx(self, msg):
+    return self.safety.safety_tx_hook(msg)
+
+  def _heartbeat(self, engaged):
+    """0xf3 param1 semantics (main_comms.h): flag write + engagement apply."""
+    self.safety.set_heartbeat_engaged(engaged)
+    self.safety.safety_heartbeat_apply()
+
+  def _pcm_status_msg(self, enable):
+    values = {"AccState": 3 if enable else 0, "AccOn1": 1 if enable else 0}
+    return self.packer.make_can_msg_panda("ACC_HUD_ADAS", 2, values)
+
+  def _latch_via_lagging(self):
+    """Drive the safety_tick lagging veto: one main-on frame (rising edge
+    grants controls_allowed), then starve past the 1 s lag threshold."""
+    self._rx(self._pcm_status_msg(True))
+    self.assertTrue(self.safety.get_controls_allowed())
+    self.safety.set_timer(2000000)
+    self.safety.safety_tick_current_safety_config()
+    self.assertFalse(self.safety.get_controls_allowed())
+    self.assertTrue(self.safety.get_safety_veto_latched())
+
+  # --- FW-A1: the latch blocks heartbeat revival ---
+
+  def test_lagging_veto_blocks_heartbeat_revive(self):
+    self._latch_via_lagging()
+    # host keeps claiming engagement (the <=1s revival the audit flagged)
+    self._heartbeat(True)
+    self.assertTrue(self.safety.get_heartbeat_engaged())  # claim is recorded...
+    self.assertFalse(self.safety.get_controls_allowed())  # ...but not granted
+    self.assertTrue(self.safety.get_safety_veto_latched())
+
+  def test_invalid_msg_veto_blocks_heartbeat_revive(self):
+    # feed every rx check so all entries are seen and valid, then corrupt the
+    # 0x32D checksum status and run the real is_msg_valid via safety_tick
+    # (byd has no checksum/counter hooks, so the corruption goes through the
+    # set helper - the invalid branch under test is the shared core one)
+    self._rx(self._pcm_status_msg(True))
+    for addr, bus, length in ((0x11F, 0, 5), (0x122, 0, 8), (0x1F0, 0, 8),
+                              (0x242, 0, 8), (0x342, 0, 8), (0x32E, 2, 8),
+                              (0x32F, 2, 8), (0x318, 0, 8)):
+      self._rx(libpanda_py.make_CANPacket(addr, bus, b"\x00" * length))
+    self.assertTrue(self.safety.get_controls_allowed())
+    self.safety.set_rx_checksum_valid(self.RXCHECK_IDX_ACC_HUD, False)
+    self.safety.safety_tick_current_safety_config()
+    self.assertFalse(self.safety.get_controls_allowed())
+    self.assertTrue(self.safety.get_safety_veto_latched())
+    self._heartbeat(True)
+    self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_3strike_mismatch_blocks_heartbeat_revive(self):
+    # engage normally, then the host stops claiming engagement (raw flag
+    # write: no 0xf3 arrives, exactly the conditions main.c's 1 Hz tick sees)
+    self._rx(self._pcm_status_msg(True))
+    self._heartbeat(True)
+    self.assertTrue(self.safety.get_controls_allowed())
+    self.safety.set_heartbeat_engaged(False)
+    for _ in range(2):
+      self.safety.heartbeat_mismatch_tick()
+      self.assertTrue(self.safety.get_controls_allowed())  # 3-strike grace
+    self.safety.heartbeat_mismatch_tick()  # third strike
+    self.assertFalse(self.safety.get_controls_allowed())
+    self.assertTrue(self.safety.get_safety_veto_latched())
+    # host resumes claiming (0xf3 param1=1): must NOT revive (previously the
+    # 3-strike drop was immediately undone by the next heartbeat)
+    self._heartbeat(True)
+    self.assertFalse(self.safety.get_controls_allowed())
+
+  # --- FW-A1: recovery paths ---
+
+  def test_car_side_acc_rising_edge_clears_veto(self):
+    self._latch_via_lagging()
+    # sustained genuine main-off (past the fall hold): the falling edge
+    # latches too - the driver (or the car) said stop
+    for _ in range(self.MAIN_FALL_HOLD_FRAMES):
+      self._rx(self._pcm_status_msg(False))
+    self.assertTrue(self.safety.get_safety_veto_latched())
+    self.assertFalse(self.safety.get_controls_allowed())
+    # standby posture (AccState=1 + AccOn1=1) or re-SET: genuine rising edge
+    # is the on-road recovery (BYD MADS re-SET with no resume button, route
+    # 19610c61f2 - car-side path, tests at :90-99)
+    self._rx(self.packer.make_can_msg_panda("ACC_HUD_ADAS", 2, {"AccState": 1, "AccOn1": 1}))
+    self.assertFalse(self.safety.get_safety_veto_latched())
+    self.assertTrue(self.safety.get_controls_allowed())  # car-side grant, unchanged
+    # and the heartbeat path works again after the clear
+    self._heartbeat(False)
+    self.assertFalse(self.safety.get_controls_allowed())
+    self._heartbeat(True)
+    self.assertTrue(self.safety.get_controls_allowed())
+
+  def test_mode_switch_clears_veto(self):
+    self._latch_via_lagging()
+    self._heartbeat(True)
+    self.assertFalse(self.safety.get_controls_allowed())
+    # a safety mode switch is a brand new session
+    self.safety.set_safety_hooks(SAFETY_BYD, 2)
+    self.assertFalse(self.safety.get_safety_veto_latched())
+    self._heartbeat(True)
+    self.assertTrue(self.safety.get_controls_allowed())
+
+  # --- regression: route 19610c61f2 behavior preserved ---
+
+  def test_no_veto_heartbeat_engage_regression(self):
+    # with no veto latched, a heartbeat claim engages immediately (MADS
+    # re-SET while moving) and drops cleanly on claim drop
+    self._heartbeat(True)
+    self.assertTrue(self.safety.get_controls_allowed())
+    self.assertFalse(self.safety.get_safety_veto_latched())
+    self._heartbeat(False)
+    self.assertFalse(self.safety.get_controls_allowed())
+    self.assertFalse(self.safety.get_safety_veto_latched())
+
+  # --- FW-A2: SAFETY_ALLOUTPUT (17) is not in the registry ---
+
+  def test_alloputput_mode_not_registered(self):
+    # set_safety_hooks scans safety_hook_registry; ALLOUTPUT was removed from
+    # the ALLOW_DEBUG block. Actual behavior on an unregistered mode: the
+    # scan finds no match, set_status stays -1 and current_safety_mode /
+    # current_hooks are NOT touched (the init branch is skipped entirely), so
+    # the previously active mode stays active (here: BYD from setUp, and on a
+    # fresh boot it would be SILENT).
+    ret = self.safety.set_safety_hooks(17, 0)
+    self.assertEqual(-1, ret)
+    self.assertEqual(SAFETY_BYD, self.safety.get_current_safety_mode())
+
+  def test_alloputput_cannot_bypass_tx_rules(self):
+    # after a rejected ALLOUTPUT attempt the previous mode's tx rules still
+    # govern: arbitrary bus-0 injection stays blocked
+    self.assertEqual(0, self.safety.set_safety_hooks(SAFETY_BYD, 2))
+    self.safety.set_controls_allowed(False)
+    self.assertFalse(self._tx(libpanda_py.make_CANPacket(0x123, 0, b"\x00" * 8)))
+    ret = self.safety.set_safety_hooks(17, 0)
+    self.assertEqual(-1, ret)
+    self.assertEqual(SAFETY_BYD, self.safety.get_current_safety_mode())
+    self.assertFalse(self._tx(libpanda_py.make_CANPacket(0x123, 0, b"\x00" * 8)))
+
+  def test_relay_only_mode_unaffected_by_latch(self):
+    # RELAY_ONLY (param 4): tx is rejected unconditionally in byd_tx_hook
+    # before any controls_allowed/veto logic, and pcm_cruise_check is never
+    # dispatched (0x32D is not in byd_rx_checks_relay). The latch must not
+    # change anything here: engage attempt + lagging veto, still all reject.
+    self.assertEqual(0, self.safety.set_safety_hooks(SAFETY_BYD, 4))
+    self._heartbeat(True)
+    self.assertFalse(self._tx(libpanda_py.make_CANPacket(0x123, 0, b"\x00" * 8)))
+    self.safety.set_timer(2000000)
+    self.safety.safety_tick_current_safety_config()
+    self.assertTrue(self.safety.get_safety_veto_latched())
+    self.assertFalse(self._tx(libpanda_py.make_CANPacket(0x123, 0, b"\x00" * 8)))
+
+
 if __name__ == "__main__":
   unittest.main()

@@ -63,6 +63,28 @@ void set_cruise_engaged_prev(bool engaged){
   cruise_engaged_prev = engaged;
 }
 
+// ***** heartbeat / veto latch helpers (FW-A1) *****
+// These run the REAL firmware code paths: set_heartbeat_engaged + the 0xf3
+// application (safety_heartbeat_apply), the 3-strike mismatch tick
+// (heartbeat_mismatch_tick, same code main.c calls at 1 Hz), and the latch
+// getter. No shadow logic lives here.
+
+void set_heartbeat_engaged(bool c){
+  heartbeat_engaged = c;
+}
+
+bool get_heartbeat_engaged(void){
+  return heartbeat_engaged;
+}
+
+bool get_safety_veto_latched(void){
+  return safety_veto_latched;
+}
+
+void set_rx_checksum_valid(int index, bool c){
+  current_safety_config.rx_checks[index].status.valid_checksum = c;
+}
+
 bool get_vehicle_moving(void){
   return vehicle_moving;
 }

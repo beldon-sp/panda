@@ -184,6 +184,9 @@ void safety_tick(const safety_config *cfg) {
       cfg->rx_checks[i].status.lagging = lagging;
       if (lagging) {
         controls_allowed = false;
+        // veto latch: a host heartbeat within <=1s must not revive actuation
+        // permission over a lagging (stale) safety message stream
+        safety_veto_latched = true;
       }
 
       if (lagging || !is_msg_valid(cfg->rx_checks, i)) {
@@ -210,6 +213,8 @@ bool is_msg_valid(RxCheck addr_list[], int index) {
     if (!addr_list[index].status.valid_checksum || !addr_list[index].status.valid_quality_flag || (addr_list[index].status.wrong_counters >= MAX_WRONG_COUNTERS)) {
       valid = false;
       controls_allowed = false;
+      // veto latch: same revival protection as the lagging veto above
+      safety_veto_latched = true;
     }
   }
   return valid;
@@ -322,7 +327,12 @@ const safety_hook_config safety_hook_registry[] = {
   {SAFETY_TESLA, &tesla_hooks},
   {SAFETY_SUBARU_PREGLOBAL, &subaru_preglobal_hooks},
   {SAFETY_VOLKSWAGEN_PQ, &volkswagen_pq_hooks},
-  {SAFETY_ALLOUTPUT, &alloutput_hooks},
+  // SAFETY_ALLOUTPUT (17) deliberately NOT registered in this BYD tree
+  // (FW-A2): it bypasses the tx hook and whitelist entirely, so under the
+  // deployed ALLOW_DEBUG build any host process could set it and inject
+  // arbitrary frames onto the vehicle bus. This tree has no ALLOUTPUT use
+  // case (the forward-bridge mode is RELAY_ONLY param 4); the alloutput
+  // hooks source is kept for upstream parity but cannot be entered.
 #endif
 };
 
@@ -356,6 +366,8 @@ int set_safety_hooks(uint16_t mode, uint16_t param) {
   reset_sample(&angle_meas);
 
   controls_allowed = false;
+  // veto latch reset: a safety mode switch is a brand new session
+  safety_veto_latched = false;
   relay_malfunction_reset();
   safety_rx_checks_invalid = false;
 
@@ -686,9 +698,44 @@ void pcm_cruise_check(bool cruise_engaged) {
   // Enter controls on rising edge of stock ACC, exit controls if stock ACC disengages
   if (!cruise_engaged) {
     controls_allowed = false;
+    // veto latch (FW-A1): only on the GENUINE main-off falling edge (not on
+    // every disengaged tick - brake-cancel/standby frames share
+    // !cruise_engaged and must not latch). A car-side main-off is the driver
+    // (or the car) saying stop; a host heartbeat must not override it.
+    if (cruise_engaged_prev) {
+      safety_veto_latched = true;
+    }
   }
   if (cruise_engaged && !cruise_engaged_prev) {
+    // genuine car-side ACC re-engage: this is the on-road recovery path for
+    // the veto latch (BYD MADS re-SET with no resume-button moment, route
+    // 19610c61f2), so clear it here and grant controls as before
+    safety_veto_latched = false;
     controls_allowed = true;
   }
   cruise_engaged_prev = cruise_engaged;
+}
+
+// Apply a host heartbeat (0xf3) engagement claim to controls_allowed. The
+// claim is NOT an actuation grant while a veto is latched (see
+// safety_veto_latched): the three core disengage vetoes and the 3-strike
+// mismatch would otherwise all be revived by the next <=1s heartbeat.
+void safety_heartbeat_apply(void) {
+  controls_allowed = heartbeat_engaged && !safety_veto_latched;
+}
+
+// Heartbeat mismatch tick (extracted from main.c so the safety test harness
+// exercises the same code): while the host stopped claiming engagement but
+// controls are still allowed, count up; at 3 strikes drop controls AND latch
+// the veto so the next heartbeat cannot silently re-grant them.
+void heartbeat_mismatch_tick(void) {
+  if (controls_allowed && !heartbeat_engaged) {
+    heartbeat_engaged_mismatches += 1U;
+    if (heartbeat_engaged_mismatches >= 3U) {
+      controls_allowed = false;
+      safety_veto_latched = true;
+    }
+  } else {
+    heartbeat_engaged_mismatches = 0U;
+  }
 }

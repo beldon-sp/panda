@@ -204,6 +204,8 @@ bool longitudinal_gas_checks(int desired_gas, const LongitudinalLimits limits);
 bool longitudinal_transmission_rpm_checks(int desired_transmission_rpm, const LongitudinalLimits limits);
 bool longitudinal_brake_checks(int desired_brake, const LongitudinalLimits limits);
 void pcm_cruise_check(bool cruise_engaged);
+void safety_heartbeat_apply(void);
+void heartbeat_mismatch_tick(void);
 
 void safety_tick(const safety_config *safety_config);
 
@@ -236,6 +238,15 @@ uint32_t ts_steer_req_mismatch_last = 0;  // last timestamp steer req was mismat
 // state for controls_allowed timeout logic
 bool heartbeat_engaged = false;             // openpilot enabled, passed in heartbeat USB command
 uint32_t heartbeat_engaged_mismatches = 0;  // count of mismatches between heartbeat_engaged and controls_allowed
+
+// Safety veto latch (FW-A1): set whenever one of the core disengage vetoes
+// fires (safety_tick lagging, is_msg_valid invalid, pcm_cruise_check car-side
+// main-off falling edge, the 3-strike heartbeat mismatch in main.c). While
+// latched, a host heartbeat (0xf3) cannot raise controls_allowed, so a host
+// cannot revive actuation permission within <=1s of a veto. Cleared only by a
+// genuine car-side ACC re-engage (pcm_cruise_check rising edge) or a safety
+// mode switch (set_safety_hooks = new session).
+bool safety_veto_latched = false;
 
 // for safety modes with angle steering control
 uint32_t ts_angle_last = 0;

@@ -33,40 +33,38 @@ class TestSilent(TestNoOutput):
     self.safety.init_tests()
 
 
-class TestAllOutput(TestDefaultRxHookBase):
-  # Allow all messages
-  TX_MSGS = [[addr, bus] for addr in common.PandaSafetyTest.SCANNED_ADDRS
-             for bus in range(4)]
+class TestAllOutputNotRegistered(unittest.TestCase):
+  """FW-A2: SAFETY_ALLOUTPUT (17) is deliberately NOT registered in this BYD
+  tree. The deployed build is ALLOW_DEBUG, and ALLOUTPUT bypasses the tx hook
+  and whitelist entirely, so any host process could set it and inject
+  arbitrary frames onto the vehicle bus; this tree has no ALLOUTPUT use case
+  (the forward-bridge mode is RELAY_ONLY, param 4). The   former
+  TestAllOutput/TestAllOutputPassthrough suites asserted the allow-all
+  semantics - their coverage is inverted here, not deleted: set_safety_mode
+  on an unregistered mode must fail closed (set_safety_hooks returns -1, the
+  previous mode stays active with its tx rules intact)."""
+
+  TX_MSGS = []  # no car-port TX; keeps the common.py cross-mode scan happy
 
   def setUp(self):
     self.safety = libpanda_py.libpanda
+    self.safety.set_safety_hooks(Panda.SAFETY_NOOUTPUT, 0)
+    self.safety.init_tests()
+
+  def test_alloputput_mode_not_registered(self):
+    for param in (0, 1):  # plain + passthrough flag variants
+      ret = self.safety.set_safety_hooks(Panda.SAFETY_ALLOUTPUT, param)
+      self.assertEqual(-1, ret, f"ALLOUTPUT param {param} must be rejected")
+      self.assertEqual(Panda.SAFETY_NOOUTPUT, self.safety.get_current_safety_mode())
+
+  def test_alloputput_cannot_bypass_tx_rules(self):
+    # the rejected ALLOUTPUT attempt must not open any hole: the previous
+    # mode's (NOOUTPUT: reject-all) tx rules still govern every scanned addr
     self.safety.set_safety_hooks(Panda.SAFETY_ALLOUTPUT, 0)
-    self.safety.init_tests()
-
-  def test_spam_can_buses(self):
-    # asserts tx allowed for all scanned addrs
     for bus in range(4):
-      for addr in self.SCANNED_ADDRS:
-        should_tx = [addr, bus] in self.TX_MSGS
-        self.assertEqual(should_tx, self._tx(common.make_msg(bus, addr, 8)), f"allowed TX {addr=} {bus=}")
-
-  def test_default_controls_not_allowed(self):
-    # controls always allowed
-    self.assertTrue(self.safety.get_controls_allowed())
-
-  def test_tx_hook_on_wrong_safety_mode(self):
-    # No point, since we allow all messages
-    pass
-
-
-class TestAllOutputPassthrough(TestAllOutput):
-  FWD_BLACKLISTED_ADDRS = {}
-  FWD_BUS_LOOKUP = {0: 2, 2: 0}
-
-  def setUp(self):
-    self.safety = libpanda_py.libpanda
-    self.safety.set_safety_hooks(Panda.SAFETY_ALLOUTPUT, 1)
-    self.safety.init_tests()
+      for addr in common.PandaSafetyTest.SCANNED_ADDRS:
+        self.assertFalse(self.safety.safety_tx_hook(common.make_msg(bus, addr, 8)),
+                         f"tx must stay blocked after rejected ALLOUTPUT: {addr=} {bus=}")
 
 
 if __name__ == "__main__":

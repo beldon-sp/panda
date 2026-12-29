@@ -354,7 +354,13 @@ int comms_control_handler(ControlPacket_t *req, uint8_t *resp) {
         // 60 s mismatch check would fire "Controls Mismatch" (route
         // 19610c61f2). Mirror the heartbeat into controls_allowed: rise
         // immediately, drop stays on the 3-strike path in main.c.
-        controls_allowed = heartbeat_engaged;
+        // Veto latch (FW-A1): the host's declared engagement is NOT an
+        // actuation grant while a safety veto is latched (lagging RX checks,
+        // invalid message, car-side ACC main-off, 3-strike mismatch) - see
+        // safety_veto_latched in safety_declarations.h. Cleared by a genuine
+        // car-side ACC re-engage or a safety mode switch, never by this
+        // heartbeat.
+        safety_heartbeat_apply();
         break;
       }
     // **** 0xf6: set siren enabled
