@@ -111,7 +111,11 @@ def ensure_version(desc, lib_field, panda_field, fn):
   def wrapper(self, *args, **kwargs):
     lib_version = getattr(self, lib_field)
     panda_version = getattr(self, panda_field)
-    if lib_version != panda_version:
+    # firmware that never answers the packets-version query (0xdd) reports 0 —
+    # e.g. the pre-sunnypilot DOS firmware shipped on tici clones. there is no
+    # version to compare, so let the reply-size dispatch handle it instead of
+    # refusing the read.
+    if panda_version != 0 and lib_version != panda_version:
       raise RuntimeError(f"{desc} packet version mismatch: panda's firmware v{panda_version}, library v{lib_version}. Reflash panda.")
     return fn(self, *args, **kwargs)
   return wrapper
@@ -140,6 +144,14 @@ class Panda:
   CAN_PACKET_VERSION = compute_version_hash(os.path.join(opendbc.INCLUDE_PATH, "opendbc/safety/can.h"))
   HEALTH_PACKET_VERSION = compute_version_hash(os.path.join(BASEDIR, "board/health.h"))
   HEALTH_STRUCT = _parse_c_struct(os.path.join(BASEDIR, "board/health.h"), "health_t")
+  # legacy health layouts, mirroring Panda::get_state() in selfdrive/pandad:
+  # the pre-sunnypilot DOS firmware on tici clones answers 0xd2 with a 58-byte
+  # struct without the wake_on_can_pkt slot, and the carrot v17 BYD firmware
+  # build (panda_fw_base@9d0a0046) with a 59-byte struct with it inserted after
+  # ignition_can_pkt. the control-read reply size identifies the layout; the
+  # current health_t is smaller than both.
+  LEGACY_HEALTH_STRUCT = struct.Struct("<8IBBBBBHBBBHfBBHBHHB")
+  CARROT17_HEALTH_STRUCT = struct.Struct("<8IBBBBBBHBBBHfBBHBHHB")
   CAN_HEALTH_STRUCT = struct.Struct("<BIBBBBBBBBIIIIIIIHHBBBIIII")
 
   HEALTH_FLAG_IGNITION_LINE = 1 << 0
@@ -530,42 +542,103 @@ class Panda:
 
   @ensure_health_packet_version
   def health(self):
-    dat = self._handle.controlRead(Panda.REQUEST_IN, 0xd2, 0, 0, self.HEALTH_STRUCT.size)
-    a = self.HEALTH_STRUCT.unpack(dat)
-    flags = a[8]
+    # request the largest of the three layouts; the reply size identifies the
+    # firmware generation, mirroring Panda::get_state() in selfdrive/pandad.
+    dat = self._handle.controlRead(Panda.REQUEST_IN, 0xd2, 0, 0, self.CARROT17_HEALTH_STRUCT.size)
+    if len(dat) == self.CARROT17_HEALTH_STRUCT.size:
+      # carrot v17 BYD firmware build: wake_on_can_pkt has no mainline
+      # counterpart and is dropped, like the C++ conversion does
+      (uptime, voltage, current, safety_tx_blocked, safety_rx_invalid, tx_buffer_overflow,
+       rx_buffer_overflow, faults, ignition_line, ignition_can, _wake_on_can, controls_allowed,
+       car_harness_status, safety_mode, safety_param, fault_status, power_save_enabled,
+       heartbeat_lost, alternative_experience, interrupt_load, fan_power, safety_rx_checks_invalid,
+       spi_error_count, _fan_stall, sbu1_voltage_mV, sbu2_voltage_mV, _som_reset) = self.CARROT17_HEALTH_STRUCT.unpack(dat)
+      interrupt_load = min(max(interrupt_load, 0.0), 255.0) / 255.0
+    elif len(dat) > self.HEALTH_STRUCT.size:
+      # pre-sunnypilot DOS firmware (58 bytes); field-trimmed variants are a
+      # few bytes shorter — pad them, as the C++ zero-init union covers the
+      # missing tail
+      if len(dat) < self.LEGACY_HEALTH_STRUCT.size:
+        dat = dat.ljust(self.LEGACY_HEALTH_STRUCT.size, b"\x00")
+      (uptime, voltage, current, safety_tx_blocked, safety_rx_invalid, tx_buffer_overflow,
+       rx_buffer_overflow, faults, ignition_line, ignition_can, controls_allowed,
+       car_harness_status, safety_mode, safety_param, fault_status, power_save_enabled,
+       heartbeat_lost, alternative_experience, interrupt_load, fan_power, safety_rx_checks_invalid,
+       spi_error_count, _fan_stall, sbu1_voltage_mV, sbu2_voltage_mV, _som_reset) = self.LEGACY_HEALTH_STRUCT.unpack(dat)
+      interrupt_load = min(max(interrupt_load, 0.0), 255.0) / 255.0
+    else:
+      a = self.HEALTH_STRUCT.unpack(dat)
+      flags = a[8]
+      return {
+        "uptime": a[0],
+        "voltage": a[1],
+        "current": a[2],
+        "safety_tx_blocked": a[3],
+        "safety_rx_invalid": a[4],
+        "tx_buffer_overflow": a[5],
+        "rx_buffer_overflow": a[6],
+        "faults": a[7],
+        "ignition_line": bool(flags & self.HEALTH_FLAG_IGNITION_LINE),
+        "ignition_can": bool(flags & self.HEALTH_FLAG_IGNITION_CAN),
+        "controls_allowed": bool(flags & self.HEALTH_FLAG_CONTROLS_ALLOWED),
+        "car_harness_status": a[9],
+        "safety_mode": a[10],
+        "safety_param": a[11],
+        "fault_status": a[12],
+        "power_save_enabled": bool(flags & self.HEALTH_FLAG_POWER_SAVE_ENABLED),
+        "heartbeat_lost": bool(flags & self.HEALTH_FLAG_HEARTBEAT_LOST),
+        "alternative_experience": a[13],
+        "interrupt_load": a[14] / 255.0,
+        "fan_power": a[15],
+        "safety_rx_checks_invalid": bool(flags & self.HEALTH_FLAG_SAFETY_RX_CHECKS_INVALID),
+        "spi_error_count": a[16],
+        "sbu1_voltage_mV": a[17],
+        "sbu2_voltage_mV": a[18],
+        "som_reset_triggered": bool(flags & self.HEALTH_FLAG_SOM_RESET_TRIGGERED),
+        "nmi_reset": bool(flags & self.HEALTH_FLAG_NMI_RESET),
+        "hardfault_reset": bool(flags & self.HEALTH_FLAG_HARDFAULT_RESET),
+        "heartbeat_disabled": bool(flags & self.HEALTH_FLAG_HEARTBEAT_DISABLED),
+        "sound_output_level": a[19],
+        "temperature": a[20] - 40.0,
+        "controls_allowed_lateral": a[21] & 1,
+        "controls_allowed_longitudinal": (a[21] >> 1) & 1,
+      }
+    # legacy/carrot-v17 layouts carry the same fields in a different order and
+    # width; mirror the C++ conversion semantics (u32 voltage/current clamped
+    # to u16, enum fields clamped to valid ranges against garbage bytes)
     return {
-      "uptime": a[0],
-      "voltage": a[1],
-      "current": a[2],
-      "safety_tx_blocked": a[3],
-      "safety_rx_invalid": a[4],
-      "tx_buffer_overflow": a[5],
-      "rx_buffer_overflow": a[6],
-      "faults": a[7],
-      "ignition_line": bool(flags & self.HEALTH_FLAG_IGNITION_LINE),
-      "ignition_can": bool(flags & self.HEALTH_FLAG_IGNITION_CAN),
-      "controls_allowed": bool(flags & self.HEALTH_FLAG_CONTROLS_ALLOWED),
-      "car_harness_status": a[9],
-      "safety_mode": a[10],
-      "safety_param": a[11],
-      "fault_status": a[12],
-      "power_save_enabled": bool(flags & self.HEALTH_FLAG_POWER_SAVE_ENABLED),
-      "heartbeat_lost": bool(flags & self.HEALTH_FLAG_HEARTBEAT_LOST),
-      "alternative_experience": a[13],
-      "interrupt_load": a[14] / 255.0,
-      "fan_power": a[15],
-      "safety_rx_checks_invalid": bool(flags & self.HEALTH_FLAG_SAFETY_RX_CHECKS_INVALID),
-      "spi_error_count": a[16],
-      "sbu1_voltage_mV": a[17],
-      "sbu2_voltage_mV": a[18],
-      "som_reset_triggered": bool(flags & self.HEALTH_FLAG_SOM_RESET_TRIGGERED),
-      "nmi_reset": bool(flags & self.HEALTH_FLAG_NMI_RESET),
-      "hardfault_reset": bool(flags & self.HEALTH_FLAG_HARDFAULT_RESET),
-      "heartbeat_disabled": bool(flags & self.HEALTH_FLAG_HEARTBEAT_DISABLED),
-      "sound_output_level": a[19],
-      "temperature": a[20] - 40.0,
-      "controls_allowed_lateral": a[21] & 1,
-      "controls_allowed_longitudinal": (a[21] >> 1) & 1,
+      "uptime": uptime,
+      "voltage": min(voltage, 0xFFFF),
+      "current": min(current, 0xFFFF),
+      "safety_tx_blocked": safety_tx_blocked,
+      "safety_rx_invalid": safety_rx_invalid,
+      "tx_buffer_overflow": tx_buffer_overflow,
+      "rx_buffer_overflow": rx_buffer_overflow,
+      "faults": faults,
+      "ignition_line": bool(ignition_line),
+      "ignition_can": bool(ignition_can),
+      "controls_allowed": bool(controls_allowed),
+      "car_harness_status": car_harness_status if car_harness_status <= 2 else 0,
+      "safety_mode": safety_mode,
+      "safety_param": safety_param,
+      "fault_status": fault_status if fault_status <= 2 else 0,
+      "power_save_enabled": bool(power_save_enabled),
+      "heartbeat_lost": bool(heartbeat_lost),
+      "alternative_experience": alternative_experience,
+      "interrupt_load": interrupt_load,
+      "fan_power": fan_power,
+      "safety_rx_checks_invalid": bool(safety_rx_checks_invalid),
+      "spi_error_count": spi_error_count,
+      "sbu1_voltage_mV": sbu1_voltage_mV,
+      "sbu2_voltage_mV": sbu2_voltage_mV,
+      "som_reset_triggered": False,
+      "nmi_reset": False,
+      "hardfault_reset": False,
+      "heartbeat_disabled": False,
+      "sound_output_level": 0,
+      "temperature": 0.0,
+      "controls_allowed_lateral": 0,
+      "controls_allowed_longitudinal": 0,
     }
 
   @ensure_health_packet_version
